@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  deobf-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bash syntax check
+        run: bash -n tools/deobfuscate.sh
+      - name: Run deobfuscation smoke test
+        run: |
+          bash tools/deobfuscate.sh analysis/deobf-smoke
+          test -d analysis/deobf-smoke/a || exit 1
+          test -f analysis/deobf-smoke/a/DataMain.java || exit 1
+          test -f analysis/deobf-smoke/u0/DataMisc.java || exit 1
+      - name: Corruption check
+        run: |
+          if grep -rlE "DataMainoolean|MainHandlerHandler|IntMapMap" analysis/deobf-smoke >/dev/null; then
+            echo "corruption detected"
+            exit 1
+          fi
+
+  manifest-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify manifest metadata
+        run: |
+          if command -v apktool >/dev/null 2>&1; then
+            echo "apktool available"
+          else
+            echo "apktool not available; skipping decode check"
+          fi

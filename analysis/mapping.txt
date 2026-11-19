@@ -1,0 +1,27 @@
+# com.syu.ms deobfuscation map
+# format: fqn  readname  (one per line)
+# fqn uses '/' for dots, e.g. a/b  DataMain
+#
+# Confirmed / high-confidence roles (see docs/deobfuscation.md).
+# NOTE: these are best-effort renames for analysis readability. They are
+# NOT the original source names historical; treat as a curated alias ledger.
+
+a/b    DataMain
+u0/b   DataMisc
+a1/a   SteerControl
+
+o1/l   MainHandler
+o1/k   UiHandler
+o1/m   HandlerUtil
+o1/e   IntMap
+o1/d   PairMap
+o1/f   ObjectMap
+o1/a0  EventBus
+o1/g0  PeriodicTask
+o1/h0  PeriodicTask2
+o1/j0  LoopTask
+o1/f0  WorkerThread
+o1/m0  Executor
+o1/n0  AppContext
+o1/v   UiRunnable
+o1/x   RemoteCallbacks

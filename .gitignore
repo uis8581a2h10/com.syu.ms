@@ -20,3 +20,8 @@ local.properties
 # ---------- Misc ----------
 *.log
 .DS_Store
+
+# ---------- Generated deobfuscation output ----------
+analysis/deobf/
+analysis/deobf-smoke/# generated deobfuscation output
+analysis/deobf/
