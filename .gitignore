@@ -1,0 +1,22 @@
+# ---------- Git ----------
+# Large binaries: keep APKs out of history (use Git LFS or artifacts/ manually).
+*.apk
+artifacts/*.apk
+
+# ---------- Decompiler / tool output (regenerable) ----------
+apktool_out/
+/tmp/
+jadx_out/
+jadx_out_device/
+jadx.log
+
+# ---------- Build ----------
+build/
+.gradle/
+local.properties
+*.iml
+.kotlin/
+
+# ---------- Misc ----------
+*.log
+.DS_Store

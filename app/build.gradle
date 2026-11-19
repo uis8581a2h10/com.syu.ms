@@ -1,0 +1,36 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.syu.ms'
+    compileSdk 24
+
+    defaultConfig {
+        applicationId "com.syu.ms"
+        minSdk 24
+        targetSdk 24
+        versionCode 2126101519
+        versionName "26.1015"
+    }
+
+    // The APK is a system-privileged package (android:sharedUserId="android.uid.system").
+    // Building a runnable APK from the decompiled sources is NOT the goal; these
+    // sources are for analysis and patching. Gradle here is scaffolding only —
+    // set up so you can at least compile-check individual packages.
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
+
+// ============================================================
+// NOTE: The decompiled tree mixes the app's own packages (app.*,
+// base.*, module.*, com.syu.*, o1.*, n0.*, a.*, ...) together with a
+// private copy of the Android framework (android.*) that this system app
+// bundles. The obfuscated class names come from ProGuard; original names
+// were removed. The native libs (libsyu_*) are NOT bundled in this APK.
+//
+// Use this project for structured analysis, NOT for a clean build.
+// See docs/rebuild.md and tools/ for the actual APK rebuild path.
+// ============================================================

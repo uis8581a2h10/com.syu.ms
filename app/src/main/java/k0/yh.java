@@ -1,0 +1,145 @@
+package k0;
+
+import android.os.SystemProperties;
+
+/* JADX INFO: loaded from: classes2.dex */
+public class yh extends nt {
+
+    /* JADX INFO: renamed from: b, reason: collision with root package name */
+    public int f12553b;
+
+    /* JADX INFO: renamed from: c, reason: collision with root package name */
+    public int f12554c = 0;
+
+    /* JADX INFO: renamed from: d, reason: collision with root package name */
+    public int[][] f12555d = {new int[]{3, 1}, new int[]{4, 2}, new int[]{5, 18}, new int[]{6, 12}};
+
+    /* JADX INFO: renamed from: e, reason: collision with root package name */
+    public boolean f12556e = false;
+
+    @Override // k0.nt, y.c
+    public y.f M1(int i2, int[] iArr, float[] fArr, String[] strArr) {
+        return null;
+    }
+
+    @Override // k0.nt
+    public void S2() {
+        ot otVar = this.f8513a;
+        otVar.f8824a = null;
+        otVar.f8828e = 1;
+        otVar.f8829f = 0;
+        otVar.f8830g = 0;
+        otVar.f8838o = 0;
+        u0.c.f17381m.a(l0.c0.f13064n, 1);
+    }
+
+    @Override // k0.nt
+    public void U2(byte[] bArr, int i2, int i3) {
+        int[][] iArr;
+        byte b2 = bArr[i2];
+        if (b2 == -1) {
+            st.M(new String(bArr, i2 + 2, i3 - 2));
+            return;
+        }
+        if (b2 == 32) {
+            byte b3 = bArr[i2 + 2];
+            byte b4 = bArr[i2 + 3];
+            this.f12554c = b3 & 255;
+            int i4 = 0;
+            while (true) {
+                iArr = this.f12555d;
+                if (i4 >= iArr.length) {
+                    break;
+                }
+                int i5 = this.f12554c;
+                if (i5 == iArr[i4][0]) {
+                    if (i5 == 0) {
+                        break;
+                    }
+                    this.f12553b = i4;
+                    break;
+                }
+                i4++;
+            }
+            if ((b4 & 255) != 0) {
+                if (i4 < iArr.length) {
+                    l0.b0.l0(iArr[i4][1], 0);
+                    return;
+                }
+                return;
+            } else {
+                int i6 = this.f12553b;
+                if (i6 < iArr.length && i6 != 255) {
+                    l0.b0.l0(iArr[i6][1], 1);
+                }
+                this.f12553b = 255;
+                return;
+            }
+        }
+        if (b2 == 36) {
+            byte b5 = bArr[i2 + 2];
+            if (SystemProperties.getBoolean("persist.syu.reversefrontdoor", false)) {
+                st.z0(1, (b5 >> 6) & 1);
+                st.z0(2, (b5 >> 7) & 1);
+            } else {
+                st.z0(1, (b5 >> 6) & 1);
+                st.z0(2, (b5 >> 7) & 1);
+            }
+            st.z0(3, (b5 >> 4) & 1);
+            st.z0(4, (b5 >> 5) & 1);
+            st.z0(5, (b5 >> 3) & 1);
+            return;
+        }
+        if (b2 == 38) {
+            if (this.f12556e) {
+                return;
+            }
+            st.l(bArr[i2 + 3], bArr[i2 + 2], false, 540);
+            return;
+        }
+        if (b2 != 125) {
+            return;
+        }
+        int i7 = bArr[i2 + 2] & 255;
+        if (i7 == 1) {
+            if (SystemProperties.getInt("persist.fyt.leftrightlighttype", 0) == 0) {
+                int i8 = i2 + 3;
+                l0.c0.b((bArr[i8] >> 3) & 1, (bArr[i8] >> 4) & 1, 0);
+                return;
+            } else {
+                int i9 = i2 + 3;
+                l0.c0.a((bArr[i9] >> 3) & 1, (bArr[i9] >> 4) & 1, 0);
+                return;
+            }
+        }
+        if (i7 == 3) {
+            int i10 = ((bArr[i2 + 3] & 255) | ((bArr[i2 + 4] << 8) & 65280)) / 100;
+            st.z0(1031, i10);
+            o1.x.C(pt.f9201f, 1049, new int[]{1, i10}, null, null);
+        } else {
+            if (i7 != 8) {
+                return;
+            }
+            st.i(bArr[i2 + 3], bArr[i2 + 4], true, 540);
+            this.f12556e = true;
+        }
+    }
+
+    @Override // k0.nt
+    public void W2() {
+        u0.c.f17381m.d(l0.c0.f13064n);
+        l0.b0.p0(l0.c0.f13065o);
+    }
+
+    @Override // k0.nt, y.c
+    public void Y1(y.b bVar, int i2, int i3) {
+        if (i2 < 0 || i2 >= 8) {
+            return;
+        }
+        o1.x.v(bVar, i2, pt.f9203g[i2]);
+    }
+
+    @Override // k0.nt, y.c
+    public void Z0(int i2, int[] iArr, float[] fArr, String[] strArr) {
+    }
+}
