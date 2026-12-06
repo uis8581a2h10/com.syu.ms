@@ -1,0 +1,364 @@
+# com.syu.ms — Audio Control Analysis
+
+Focus: **how audio focus / priority works** and **how to drive it from a test app**,
+plus the per-channel volume/EQ control surface.
+
+Evidence paths:
+- `analysis/deobf/` — deobfuscated decompiled master service (source of truth here)
+- `jadx_out/src/sources/` — raw jadx output of `com.syu.ms`
+- `/root/bt/jadxout/sources/` — decompiled BT app (`com.syu.bt`)
+- Live device (u8581, platform 825, chip **C2313**) via `adb -s localhost:5555`
+
+---
+
+## 1. The focus model: "appId", not Android AudioFocus
+
+The master service routes/ducks audio with a **single "current app channel" state
+(appId, 0–19)**. Everything — MCU/BSP channel routing, amp muting, DSP state — is
+keyed off it. Android audio focus is *also* used, but the actual audibility of
+phone music is decided by this appId state machine.
+
+### 1.1 The focus API
+
+`u0.DataMisc.f17306c` is the current focus object (an implementation of `u0.h`).
+Setting it is one call:
+
+```java
+u0.DataMisc.f17306c.c(appId);   // u0/a.java  →  "========>>>> to Appid : " + appId
+```
+
+`u0.a.c(int)` (u0/a.java:154) is the real handler. Key logic (verbatim):
+
+```java
+Log.e("Qin", "========>>>> to Appid : " + i2);
+Log.e("Qin", "========>>>> Appid DataBt.sPhoneWork: " + h0.c.G
+        + " DataBt.weCatState: " + h0.c.f2509m0
+        + " DataBt.phoneVoice: " + h0.c.U);
+boolean z4 = h0.c.G == 1 || h0.c.f2509m0 || h0.c.U == 1;   // BT call / wechat / phone voice
+if (z4) i2 = 2;                    // BT phone ALWAYS wins → force appId 2
+else if (i.l3().f17479x) i2 = 15;  // some in-call state → appId 15
+u0.DataMisc.F = i2;
+...
+if (i2 >= 0 && i2 < 20) {
+    d.s(i2);
+    Log.e("Qin", "-------------UI Change AppId to " + i2);
+    g(i2);                          // → write MCU state (below)
+    y0.f.f18029b.a(i2);             // notify AudioDevice
+    ...
+} else  log "切换通道条件不满足，返回！！！"  // switch blocked when MCU/ACC off
+```
+
+**Gating:** the switch is refused unless MCU power (`sMcuOn`) and ACC
+(`sAccOn`) are on. While a BT call / WeChat / phone-voice session is active,
+appId is forced to 2 (BT phone) — this is the top priority.
+
+### 1.2 appId → MCU state table
+
+`u0/a.java` static table `f17288h` (initialized `h()` at u0/a.java:144):
+
+```java
+f17288h = {27,18,23,25,16,21,17,24,26,40,41,35,36,37,39,42,43,44,...}
+// index:  0  1  2  3  4  5  6  7  8  9 10 11 12 13 14 15 16 17
+```
+
+`g(i2)` sends the mapped byte over serial to the MCU, which does the actual
+routing/muting on the audio path:
+
+```java
+public final void g(int i2) {
+    int i3 = f17288h[i2];
+    k.s(1, 0, i3);          // MCU frame: cmd=1, sub=0, state=i3
+    ...
+}
+```
+
+Observed in logcat while BT music tab is active:
+`E sound: audioType = 3 current: 36 to :36 max: 36` — the per-1-second sync loop
+confirming appId **3** is the live focus.
+
+### 1.3 Known appId values (from call sites)
+
+| appId | Meaning | Evidence |
+|---|---|---|
+| 0 | null / launcher (release) | `Ipc_New.requestAppId(0)`, `Receiver: com.zjinnova.zlink → c(0)` |
+| 1 | radio | `e/h.java:167` (RADIOTAENTER) |
+| 2 | **BT phone (HFP)** | `u0/a.c()` forces `i2=2` on call; BT app `isAppIdBtPhone(): DATA[0]==2` |
+| 3 | **BT music (A2DP)** | BT app `isAppIdBtAv(): Main.DATA[0]==3`; music tab requests it |
+| 5 | carplay? | `e1/j.java:39` |
+| 10 | Carlink / phone mirror | `Receiver.Y()`, `EasyConn.g0()`, `g1/c.java` — "com.tima.carnet.vt" |
+| 14 | ? | `e1/j.java:41`, `g/a.java:143` (pair 5/14) |
+| 15 | BT phone (TZY/customer variant) | `isAppIdBtPhone(): DATA[0]==15` |
+| 16 | OBD | `Receiver.b0()`: `status!=0 → c(16)`, `else c(-1)` |
+
+`u0.DataMisc.D` = current appId (readable via binder get, §3.2). `-1` = "restore
+previous" (`DataMisc.C` holds previous value).
+
+### 1.4 Why you only hear the phone in the BT app's music tab
+
+Two independent things must be true for A2DP audio to come out of the speakers:
+
+1. **Android audio focus** — `com/syu/bt/page/Page_Av.java:124` (music tab
+   `resume()`):
+   ```java
+   MyMediaPlayer.getIntances().audioManager.requestAudioFocus(
+       MyMediaPlayer.afChangeListener, 3 /*STREAM_MUSIC*/, 1 /*DURABLE*/);
+   ```
+2. **appId 3 over IPC** — same `resume()`:
+   ```java
+   if (CustomerUtil.isYFConfig() || !Bt_IpcObj.isAppIdBtAv())
+       App_Bt.getInstance().mIpcObj.requestAppIdRight(FinalBtCtrl.Page_Av);
+   ```
+   which chains:
+   ```
+   requestAppIdRight(Page_Av=10010)                 com/syu/app/ipc/Bt_IpcObj.java:686
+     → Ipc_New.requestAppIdBtAv()                   Ipc_New.java:1644
+     → Main.requestAppIdByOnTop(3)                  Main.java:207
+     → Main.requestAppId(3) → PROXY.cmd(0, 3)       Main.java:202
+     → IRemoteModule.cmd(0, [3], null, null)        binder transact 1
+     → master: u0/i.N2 case 0                       u0/i.java:530
+     → u0.DataMisc.f17306c.c(3)                     → MCU state 23, speakers unmute A2DP
+   ```
+   The BT app **re-asserts every 1 s** (`Runnable_REQEUST`, Main.java:221) until
+   the readback (`Main.getI(0)`) returns 3, so the music tab is sticky. Leaving
+   the tab sends `requestAppId(0)` ("null") and the MCU mutes the A2DP path —
+   even though the A2DP link and Android focus survive. **That is the bug you
+   see: focus alone is not enough; appId must be 3.**
+
+Other A2DP focus sources the master service accepts (same `X()`/`Y()` pair,
+`app/Receiver.java:108-131`):
+
+| broadcast action | effect |
+|---|---|
+| `net.easyconn.a2dp.acquire` / `com.eryanet.a2dp.acquire` / `com.carnet.vt.a2dp.start` | `c0.a.sEasyconnA2dpRequire = true` → focus → appId 3 (1 s delay), `X()` |
+| `net.easyconn.a2dp.release` / `com.eryanet.a2dp.release` / `com.carnet.vt.a2dp.stop` | release → restore prev appId, `Y()` |
+| `BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED` (state 2) | only if `Configure.Property.BLUETOOTH_TYPE.d(-1) > 0` → `y0.h.M()` (A2DP state init) |
+| `com.zjinnova.zlink` | if appId ∈ {3,10} → `c(0)` (release) |
+
+Gate for the broadcast path: `f.b.f1877d.f1880c.h()` — true only when the
+"audio from play status" strategy is active (`f/d.java:273` `h(){return true;}`
+vs `f/a.java` `h(){...}`), selected by `g.f.f(13)` (feature level ≥ 13).
+
+---
+
+## 2. Volume & channel controls (DSP / amp layer)
+
+### 2.1 Hardware path
+
+```
+binder IRemoteModule.cmd(id, ints,...)  (module 4 = sound, handled by y0.j.N2)
+  → y0.h.s0(cmdId, args...)  (y0/h.java:1212)
+  → j.a3().L2().s(cmdId, ...)  → serial frame to MCU/BSP (z.k.s, "AT#" prefix
+     frames, /dev/ttyS3 or /dev/ttyMbx3, 115200 baud)
+  → MCU/BSP writes the audio IC (this device: C2313, 4-channel DSP amp)
+```
+
+Logcat confirms the link: `E BT: BT write data: AT#…`, `E MCU: Send to Mcu Data:`.
+
+### 2.2 Sound-module command IDs (`y0/j.N2`, module/sound binder)
+
+| cmd | args | effect (AudioDevice method) |
+|---|---|---|
+| 0 | [v] | main volume step (`h.u0`): +/− step, `k.s(231, vol)` to MCU |
+| 1 | [a,b] | `h.p(a,b)` |
+| 3 | [a,b] | `h.k(a,b)` |
+| 6 | [idx, val] | `h.g0` "index/value" |
+| **9** | [ch, gain] | **`AudioDevice.M(ch,gain)` — per-channel gain write**, `y0.h.s0(9, ch, x0(ch)+gain)`; log `C2313: index== ch, gain: v` |
+| **15** | [ch, val] | `AudioDevice.L(ch,val)` |
+| **18** | [ch, val] | `y0.h.s0(18, ch, val)` — per-channel volume (from `AudioDevice` `L()`/internal) |
+| **20** | [ch, val] | `AudioDevice.O(ch,val)` — `y0.h.s0(20, ch, y0(ch)+val)` — per-channel volume (alt scale) |
+| **27** | [a,b] / [on] | speaker gain (`y0.h.s0(27, …)`) |
+| 28 | [on] | `AudioDevice.E0` — **bass boost on/off** (`STORE.P2BASSON`) |
+| 29 | [0x20000\|0x40000, v] | `AudioDevice.D0` — P2B filter gain (L/R) |
+| 30 | [0x20000\|0x40000, v] | `AudioDevice.C0` — P2B filter freq (L/R) |
+| 31 | [65552/65568/…, v] | speaker phase/link (4 variants) |
+| 36 | [a,b,c] | `AudioDevice.B0` |
+| 37 | [v] | `y0.h.s0(37, v)` |
+| 51–55 | … | mode/loud/surround group: `s0(51,0,100)`, `s0(52, this.I)`, `s0(55, on)` |
+| 64 | [on] | `y0.h.s0(64, on)` |
+| 67/73 | — | special passthrough (skips normal path) |
+| 72 | [on] | **`s0(72,1/0)` — "customize/lock" master flag** (set whenever any custom
+  EQ/channel value is written; cleared by `AudioDevice.C()`) |
+| 79/80 | [on] | `k.s(1,0,215/216)` / `(1,0,217/218)` — direct MCU pairs |
+| 86 | [v] | delayed via `o1.j.c(new b(ints,86))` |
+| 89 | [n, …] | **get/set register-like values on AudioDevice**: `b0(n, args)` returns
+  values (also the `get` path, `y0/j.M1 case 89`); `p1(n, keys, vals)` sets |
+| 91 | [on, bit<128] | 128-bit state mask (mute bits? `BitSet f18140j`), `s0(16384, v)` |
+| 95 | [v] | **`AudioDevice.A(v)` — beep/UI-sound volume** (0–10), `STORE.VOLUME_BEEP` |
+| 35/57 | — | handled before the switch (passthrough) |
+
+Per-channel helpers on `AudioDevice` (module/sound/AudioDevice.java):
+- `M(int ch, int gain)` — channel gain write, log-tagged `C2313` (line ~1051)
+- `O(int ch, int val)` — channel volume, scale `y0(ch)` (line 1098)
+- `L(int ch, int val)` (line 1032)
+- `V0(int ch, int val)` — balance offset, seeded at boot from
+  `sys.lsec.volume_balance_offset_<ch>` (16/20 channels, ctor line 722)
+- `P(int 0..3)` — select stored register-array group (A0/B0/C0/D0) → `y0.h.o(a,b)`
+- `N()` — next stored channel config (cycles `SparseArray<int[]> f15056b`)
+- `Q0(int[] table)` — install static gain table `G0` (used by `E()`/`F0()`)
+
+### 2.3 STORE settings (EQ/scene values)
+
+`AudioDevice.STORE` enum (~110 entries) is the per-setting value store, e.g.
+`P2BASSON, P2BFFREQ/GAIN (L=0x20000?R=0x40000), SURRON, SURRGAIN, HPFFA/B,
+IIRA/B, BAL_FADE, SPEAKER_GAINS, NOISE_GATE, SOUND_3D, VOCALS,
+FREQ_CUT_5_1CH/2WAY/3WAY, SPK_PHASE, OPTICAL_*, EQ_CUSTOME_ONE..SEVEN(_EX),
+VOLUME_BEEP, VOLUME_OFFSET(_UI), DLY_MIXER_*`.
+Values are read back from the MCU on load (`h0` thread `f15092t`,
+`Z(STORE, int[])`) and written with `G0(STORE, int)` / `H0(STORE, int[])`.
+
+### 2.4 Chip selection (what this device runs)
+
+`y0.h.V(moduleId)` (y0/h.java:601) constructs the active `AudioDevice`. Chip is
+chosen from `ro.sys.audio_ic` or `persist.sys.syu.audio` (`n0/d4.o3`,
+log `"loadAudio type : " + str`):
+
+| id | class | notes |
+|---|---|---|
+| 1 | C3702 | 3 bands |
+| 2 | C8288 | 7 bands |
+| 6 | C32107(16,3) | |
+| 7 | module/sound/a (13,3) | "7602" |
+| 8 | **C2313** | **this device** — `persist.sys.syu.audio=2313`, 4 inputs (IN1–IN4), regs: VOL(0), SW(64), BASS(96), TREBLE(112), FL(128), FR(160), RL(192), RR(224); ctor `super(2,1)` |
+| 9 | C7729 | |
+| 10 | C32107S(27,3) | |
+| 11 | C7604 / C7604_NAVI_DIR | `persist.lsec.navileft==1` → NAVI_DIR |
+| 12/17/18 | DU561 / DU561NEW / DU561NEW2 | |
+| 13/14 | C7738 / C7738FC | |
+| 15 | C7738NOR7870(_TDM) | `sys.lsec.tdm` |
+| 16 | C7739_48 / C7739 / C7739_QC | `sys.lsec.dspfs`, `sys.lsec.ext_dsp` |
+| 20 | C7738NOR_QUALCOMM / _QC | `sys.lsec.ext_dsp` |
+| 21 | C7739CH8 | 8 ch |
+| 4 | y0.k | |
+| 5 | y0.c | |
+| 3/19/def | y0.e | no-audio base |
+
+EQ is `super(bandCount, paramCount)` — e.g. C2313 = 2 bands × 1 param.
+
+### 2.5 Relevant system properties (verified on device)
+
+```
+persist.sys.syu.audio          = 2313        # chip select (AUDIO_IC)
+persist.lsec.af_timeout        (unset)       # AUDIO_FOCUS_TIMEOUT
+sys.lsec.volume_duck           = -1          # SYSTEM_VOLUME_DUCK
+sys.lsec.audio_stream_max_limit_  (per-src)  # AUDIO_STREAM_MAX_LIMIT
+sys.lsec.eqconfig                            # EQ_CONFIG
+sys.lsec.volume_offset / vol_ui_offset      # MAIN_VOLUME_OFFSET(_UI)
+sys.lsec.volume_balance_offset_<ch>         # VOLUME_BALANCE_OFFSET (per channel)
+sys.lsec.eq_multi_custome                        # EQ_MULTI_CUSTOME
+sys.lsec.button_effect_enable / _custom        # BUTTON_SOUND_EFFECT_*
+sys.fyt.bluetooth_type       = 8             # BT chip type (affects A2DP handling)
+persist.lsec.enable_a2dp     = true
+sys.fyt.cpstate              = 1             # CarPlay state
+persist.fyt.ValueForEQ / ValueForBass / ValueForSurround   # preset values
+persist.audio.mic.senstivity                    # mic sensitivity (h0.b.a())
+syu.bt.show.pip                                 # BT pip behavior (u0/a.c)
+persist.sys.syu.thirdplayer                     # third-party player pkg (u0/a.i)
+ro.fyt.platform = 825, ro.fyt.mcu_type = 1      # → MCU serial /dev/ttyS3 (115200)
+```
+
+---
+
+## 3. Test-app attack surface
+
+### 3.1 Binder (preferred — same path the BT app uses)
+
+- **Service:** `com.syu.ms/app.ToolkitService` (bound by class name; the BT app
+  binds it with `intent.setClassName("com.syu.ms", "app.ToolkitService")`,
+  `com/lsec/core/ipc/Conn.java:10`).
+- **Toolkit interface:** `com.syu.ipc.IRemoteToolkit`
+  - transact **1**: `int module` → returns module `IBinder`
+  - module ids: main 0, radio 1, **bt 2**, dvd 3, **sound 4**, ipod 5, tv 6,
+    canbus 7, tpms 8, dvr 9, steer 10, customer 11, obd 12, test 13, can.up 14,
+    amp 15, emitter 16, gsensor 17, gestrue 18
+- **Module interface:** `com.syu.ipc.IRemoteModule`
+  - transact **1**: `cmd(int cmd, int[] ints, float[] flts, String[] strs)`
+  - transact **2**: `get(int id, …) → {int[] ints, float[] flts, String[] strs}`
+  - transact 3/4: callback register/unregister
+- **Main module (id 0):** `cmd 0, [appId]` → sets focus (§1.4); `get 0` →
+  `[currentAppId]` (u0/i.java:477). Other main cmds: 1..13 = u0.d.{f,r,j2,z0,G,
+  I,E,n2,l2,Q,S,U,y} (navi/obd/etc.).
+- **Sound module (id 4):** table in §2.2.
+
+Minimal client (raw Parcel, no AIDL — AIDL stubs from the BT app work too, see
+`/root/bt/jadxout/sources/com/syu/ipc/IRemoteModule.java`):
+
+**VERIFIED LIVE** (12-06, device u8581): `bindService` to `com.syu.ms/app.ToolkitService`
+succeeds even for a debug-signed non-system app (the exported service does not
+check signatures); main/sound modules bind; `get 0` returned current appId 10
+(carlink); `cmd 0 [10]` echo produced `E Qin: UI Change AppId to 10` in the master
+service logcat. Working test app: `/root/audiofocus-test` (APK in `out/`).
+
+```java
+Intent it = new Intent().setClassName("com.syu.ms", "app.ToolkitService");
+bindService(it, conn, 0);
+// onServiceConnected:
+Parcel d = Parcel.obtain(), r = Parcel.obtain();
+d.writeInterfaceToken("com.syu.ipc.IRemoteToolkit");
+d.writeInt(4);                       // sound module
+IBinder tk = binder;  tk.transact(1, d, r, 0); r.recycle();
+// r has the module binder
+```
+
+> Permissions: `com.syu.ms` runs `android.uid.system` but the `app.ToolkitService`
+> exported service binds for any app on this build (verified). If a future build
+> adds signature checks, sign with platform key or install as priv-app in `/oem/app`.
+
+### 3.2 Reading current state (no root needed)
+
+- `logcat`: `Qin|Appid` (`to Appid:`, `UI Change AppId to`), `sound`
+  (`audioType = N`), `BT` (`BT write data: AT#…`), `MCU` (`Send to Mcu Data:`).
+- `getprop persist.sys.syu.audio` etc.
+- With root: MCU serial is `/dev/ttyS3` @115200 (frames `AT#<payload>\r\n`),
+  MCU detect cmd `148,170`.
+
+### 3.3 Broadcasts (no binder needed)
+
+`app.Receiver` (registered at boot, priority 1000) accepts:
+- `com.eryanet.a2dp.acquire` / `.release`
+- `com.carnet.vt.a2dp.start` / `.stop`
+- `net.easyconn.a2dp.acquire` / `.release` (if EasyConn plugin active)
+- `com.zjinnova.zlink` (release 3/10 → 0)
+- `com.glsx.navi.voip` (extra `status`) → OBD appId 16
+- `android.intent.action.RADIOTAENTER` / `RADIOTAEXIT`
+
+⚠️ The broadcast path for a2dp.acquire only fires when
+`f1880c.h()` is true (play-status strategy, feature ≥ 13). On this device it is
+**not** active (no `persist.lsec.*` play-status props set) — so prefer the
+binder or test both.
+
+### 3.4 Android audio focus part
+
+Replicate `Page_Av`: `AudioManager.requestAudioFocus(listener, STREAM_MUSIC,
+AUDIOFOCUS_GAIN)` (+ `MediaPlayer.setAudioStreamType(2)` for the actual A2DP
+sink). Alone this is insufficient — appId must also be 3 (or whatever "music"
+channel your fix maps to).
+
+---
+
+## 4. Toward a "single passthrough focus" (goal)
+
+Current architecture: **one** appId at a time; the MCU routes that channel
+through the DSP chain and mutes the rest (A2DP mute is explicit: `h0.b.a0()`
+"muteA2dp … VA/VB", h0/b.java:461). To get *all* audio through simultaneously
+with independent levels, options in increasing invasiveness:
+
+1. **Emulate the music tab permanently** (binder cmd 0 → appId 3 + hold focus)
+   — only gives A2DP, not "all at once".
+2. **Find an MCU passthrough state**: the state table `f17288h` has 18 entries;
+   the MCU may have an unexposed "mix all" state (test raw `k.s(1,0,N)` values
+   16–44 by writing to the sound module or serial with root; observe `AT#`
+   logs + speaker output).
+3. **Patch `u0.a.c()`** in `com.syu.ms` (smali) to bypass the single-appId
+   mutex — e.g. stop writing `k.s(1,0,…)`, or map appId→state to always-on
+   mixing states, and use sound-module cmds 9/18/20/27 + balance props for the
+   per-channel levels. The repo already supports APK rebuild
+   (see `docs/rebuild.md`).
+4. **BSP/MCU firmware**: the real mixer logic lives on the MCU; a "mix" mode
+   flag (cmd id 160/161 pair in `y0.h.u0(-5)` — `k.s(1,0,160/161)` — looks like
+   an A2DP-mix on/off pair and is worth probing first).
+
+Promising existing knobs to probe:
+- `k.s(1,0,160)` / `(1,0,161)` — A2DP mix off/on (`y0/h.u0(-5)`)
+- `k.s(1,0,144/145)` — BT audio substate 0/1 (`y0/h.b0`)
+- sound cmds 9/18/20/27 per-channel gains; `sys.lsec.volume_balance_offset_<ch>`
+- `sys.lsec.volume_duck` (currently -1), `persist.lsec.af_timeout`
