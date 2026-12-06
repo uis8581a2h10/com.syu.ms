@@ -161,7 +161,8 @@ Logcat confirms the link: `E BT: BT write data: AT#…`, `E MCU: Send to Mcu Dat
 | 0 | [v] | main volume step (`h.u0`): +/− step, `k.s(231, vol)` to MCU |
 | 1 | [a,b] | `h.p(a,b)` |
 | 3 | [a,b] | `h.k(a,b)` |
-| 6 | [idx, val] | `h.g0` "index/value" |
+| 6 | [idx, val] | `h.g0` (legacy index/value) |
+| **12** | [src 0–47, vol 0–20] | **`y0.h.g0(src,vol)` — per-source main volume** (VERIFIED LIVE): persists, MCU id 82+src, and logs `D sound: vol = N volBt = 36;volPlayer = 0;volNavi = 36;volVa = 7;volFm = 0;volNotify = 5 appid : 15` |
 | **9** | [ch, gain] | **`AudioDevice.M(ch,gain)` — per-channel gain write**, `y0.h.s0(9, ch, x0(ch)+gain)`; log `C2313: index== ch, gain: v` |
 | **15** | [ch, val] | `AudioDevice.L(ch,val)` |
 | **18** | [ch, val] | `y0.h.s0(18, ch, val)` — per-channel volume (from `AudioDevice` `L()`/internal) |
@@ -332,6 +333,105 @@ Replicate `Page_Av`: `AudioManager.requestAudioFocus(listener, STREAM_MUSIC,
 AUDIOFOCUS_GAIN)` (+ `MediaPlayer.setAudioStreamType(2)` for the actual A2DP
 sink). Alone this is insufficient — appId must also be 3 (or whatever "music"
 channel your fix maps to).
+
+---
+
+## 5. Channel configuration: appId → source → DSP ("what is ch0–3?")
+
+There are **three independent layers**; all are configurable, two from the test app.
+
+### 5.1 Layer 1 — appId → audio source
+
+`y0.f.f18085z0[appId]` (20 entries) maps each focus channel to a **48-entry
+audio-source index**. Live values on this device (set at boot by `n0/d4` /
+`chip/Chip` / `n0/u`):
+
+```
+appId 1 (radio)  -> src 0 "radio" (or 6 "player", per Chip.java:855-864)
+appId 2 (BT HFP) -> src 6 "player"   (RDA) or src 2 "btphone" (INNER BT)
+n0/d4:  [2] = 6, [3] = 6   if sys.fyt.bluetooth_type in {1,8} (RDA, this device = 8)
+        [2] = 2, [3] = 3   otherwise (btphone / btav)
+appId 7/15       -> src 6 "player" / src 1 "dvd"
+```
+
+The 48 sources, indexed by name (`y0/h.f0()`):
+
+```
+ 0 radio   1 dvd     2 btphone  3 btav     4 ipod     5 aux
+ 6 player  7 navi    8 tv       9 car.btphone  10 car.usb  11 car.radio
+```
+
+### 5.2 Layer 2 — per-source volume (the big one)
+
+`y0.f.f18079w0[source]` (48 entries, **0–20 scale**) = default/main volume for
+each source. Seeded from system properties at boot (`m1/c.q()`):
+
+```
+ro.fyt.def.sb.<name>   for name in {radio,dvd,btphone,btav,ipod,aux,player,navi,tv,
+                                    car.btphone,car.usb,car.radio}   (0-20)
+```
+
+Runtime control — **sound module cmd 12** (`y0/h.g0()`):
+
+```java
+// binder: sound.cmd(12, [source, vol])   vol clamped 0..20
+y0.h.g0(src, vol)  // writes prop, MCU id 82+src, DSP y0.e.m(src,vol), then M()
+```
+
+**VERIFIED on device (via test app):** `sound.cmd(12, [6, 5])` changed the
+live source volume and the master service logged the full per-source state:
+`vol = 5  volBt = 36 ;volPlayer = 0 ;volNavi = 36 ;volVa = 7 ;volFm = 0
+;volNotify = 5 appid : 15`. Note the master logs per-source volumes in its own
+0–36 space while cmd-12 input is clamped 0–20 (scaled through chip tables).
+`ro.fyt.def.sb.*` are NOT set on this unit (defaults used).
+
+This is the per-channel knob that survives across focus switches: when focus
+moves to appId A, the service calls `e.m(f18085z0[A], f18079w0[f18085z0[A]])`.
+
+### 5.3 Layer 3 — DSP (C2313) registers & speaker mapping
+
+C2313 = 2 EQ bands (bass/treble) × 1 param, but the chip itself has **4 DSP
+inputs (IN1–IN4)** and 8 gain registers:
+
+```
+REG:  VOL(0)  SW(64)  BASS(96)  TREBLE(112)  FL(128)  FR(160)  RL(192)  RR(224)
+      gain 0-31 (table L0 = {0,0,0,0,0,0,0,0,0,3,6,9,12,16,20,24,31})
+```
+
+**AppId → DSP input** (`C2313.F()` + `a(appId)`): on focus change the input
+selector register `SW|IN` (E1) is set from `f15060d[appId]`:
+
+```
+IN1 <- appIds 1,2,4,5,8,9,10,11,12,13,14,15,16   (radio/dvd/bt/ipod/tv/aux/…)
+IN2 <- appId 3  (BT A2DP music)
+IN3 <- appId 6,7 (media player / navi)
+IN4 <- unused
+```
+
+**DSP input → speakers** (`C2313.F()`, 17 channels of the MCU mixer):
+```
+IN1 -> mixer ch 0,1 (FL/FR)
+IN2 -> mixer ch 2,3
+IN3 -> mixer ch 4,5,6,11,12,13
+IN4 -> mixer ch 7,8,9,10,14,15,16
+```
+
+Speaker gains FL/FR/RL/RR (F1/G1/J1/K1) follow the per-source volume on every
+volume change (`C2313.j()`, log `bal/fade`), with balance/fade offsets from
+`sys.lsec.volume_balance_offset_<n>`. Bass/Treble via sound **cmd 9**
+(band 0=bass, 1=treble). Subwoofer level per source (`C2313.m()`, table N0
+{24,16,8,0}); **navi-mix** (r0, "isSupportNaviMix") ducks navi into the sub when
+media plays — this is a real hardware mixer path (IN3+INx simultaneously).
+
+### 5.4 Multi-channel testing plan (app supports)
+
+1. **All sources audible one at a time, independently leveled**: pick source in
+   `f18085z0` (focus appId), set each source's level with **cmd 12** [src, vol].
+2. **Simultaneous output**: the only built-in simultaneous path is navi-mix
+   (IN3 navi + current source). For a true multi-source mix the MCU mixer table
+   (17 ch, §5.3) would need extra routing — probe states 160/161 (§4) or patch.
+3. **Live monitor**: `logcat -s C2313 soundMute main` + `getprop ro.fyt.def.sb.*`
+   (values persist after cmd 12 writes).
 
 ---
 
