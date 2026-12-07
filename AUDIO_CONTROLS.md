@@ -562,3 +562,72 @@ sound cmd 0 means *set absolute volume*. Every probe then silently acted as
     d.writeIntArray(args);
     d.writeFloatArray(null);
     d.writeStringArray(null);
+
+## 7. Why alerts were silent (measured, 2025)
+
+Two independent faults, both now fixed:
+
+### 7.1 The system sound settings are NULL
+
+On this firmware:
+
+    settings get system notification_sound  -> null
+    settings get system ringtone            -> null
+    settings get system alarm_alert         -> null
+
+`RingtoneManager.getDefaultUri(type)` therefore returns a URI that resolves to
+**nothing**: `Ringtone.getTitle()` reported `Default (None)`. Calling `play()` on
+it succeeds silently — which is exactly why no tones were ever heard even though
+the code ran. Any app relying on the default alert URI is silent on this unit.
+
+Fix: verify the resolved default actually has a title, else fall back to a
+concrete existing file. Real paths on this unit:
+
+    /product/media/audio/ringtones/Andromeda.ogg   (ringtone)
+    /product/media/audio/notifications/Adara.ogg   (notification)
+    /system/media/audio/ringtones/fyt.ogg          (NOT /product - that path is empty)
+
+Setting them explicitly also repairs stock notifications:
+
+    settings put system notification_sound /product/media/audio/notifications/Adara.ogg
+    settings put system ringtone         /product/media/audio/ringtones/Andromeda.ogg
+    settings put system alarm_alert      /product/media/audio/ringtones/Andromeda.ogg
+
+### 7.2 U_PHONE_STATE never reports RING
+
+`FinalBt.U_PHONE_STATE` (update code 9) is documented with 4 = RING, but on this
+unit the observed value distribution is only 0, 1, 2, 3, 5 — **4 never occurs**.
+Incoming calls appear directly as 3 (dial) and then 5 (talk). A handler that
+fires the ringtone only on `state == 4` is dead code on this head unit; treat
+3 as ringing as well.
+
+### 7.3 Alerts do not need a source switch
+
+Measured with `ToneGenerator` on `STREAM_NOTIFICATION` at 100%:
+
+| appId | source | beeps heard |
+|------:|--------|-------------|
+| 0 | none/idle | yes (3/3) |
+| 3 | BT A2DP | yes (all) |
+
+Android-side audio is audible whether or not BT owns the MCU input, so an alert
+tone can be played **on top of** whatever source is selected. No appId switch is
+required to deliver an alert — switching is only needed to make the phone's own
+audio (call/media) audible.
+
+### 7.4 sound cmd 8 is a beep *setting*, not a tone
+
+`h.r()` / sound module cmd 8 maps to MCU key 83 (off) / 84 (on) and toggles the
+**touch beep setting**. It does not emit a one-shot tone, and the MCU echoes the
+new state back. Sending `cmd8 [1]` therefore silently enables beep-on-every-tap.
+
+## 8. Related MCU keys worth knowing
+
+| Key | Sent by | Effect |
+|----:|---------|--------|
+| 83 / 84 | `y0.h.r()` (sound cmd 8) | touch beep off / on (setting) |
+| 144 / 145 | `y0.h.b0()` (sound cmd 9) | BT audio substate off / on |
+| 160 / 161 | `y0.h.u0(-5)` | A2DP mix off / on |
+| 147 / 146 | `y0.h` (pair) | another on/off pair |
+| 150 / 151 | `u0.d.f1()` | another on/off pair |
+| 231 | `y0.h.u0(default)` | main volume report |
