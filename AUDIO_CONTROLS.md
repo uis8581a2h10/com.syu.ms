@@ -437,6 +437,14 @@ media plays — this is a real hardware mixer path (IN3+INx simultaneously).
 
 ## 4. Toward a "single passthrough focus" (goal)
 
+> **VERDICT (measured on the unit, 2025): a universal sink is not achievable on
+> C2313.** Radio and BT have never been observed playing at the same time, and
+> the code explains why: the chip's input selector is a 2-bit register field
+> holding one of four inputs, with no downmix. See §5.1.
+>
+> The practical solution is a **BT-priority event-driven router**, not a pin.
+> See §6.
+
 Current architecture: **one** appId at a time; the MCU routes that channel
 through the DSP chain and mutes the rest (A2DP mute is explicit: `h0.b.a0()`
 "muteA2dp … VA/VB", h0/b.java:461). To get *all* audio through simultaneously
@@ -462,3 +470,95 @@ Promising existing knobs to probe:
 - `k.s(1,0,144/145)` — BT audio substate 0/1 (`y0/h.b0`)
 - sound cmds 9/18/20/27 per-channel gains; `sys.lsec.volume_balance_offset_<ch>`
 - `sys.lsec.volume_duck` (currently -1), `persist.lsec.af_timeout`
+
+## 5.1 Why "all at once" is impossible on C2313 (verified)
+
+`module/sound/C2313.java` — three setters share one bitfield, `REG.SW = 64`
+(0x40), held in `f15185f1` and pushed with `N1()` (MCU cmd 68):
+
+| Setter | Mask | Bits | Meaning |
+|--------|-----:|-----:|---------|
+| `E1(input)` | `& -4` | [1:0] | **input select**, 0..3 = IN1..IN4 |
+| `I1(loud)`  | `& -5` | [2]   | loudness |
+| `H1(mix)`   | `& -25`| [3:4] | mix / SW level | → `N0 = {24,16,8,0}` |
+
+`E1` is `narrow` by construction: it writes exactly one of four input codes, so
+the MCU can feed **one** analog input to the DSP at a time. `H1` only scales
+that one already-selected input (mix level for the navi-voice duck), it does not
+add a second source. Therefore radio (IN2) and A2DP cannot both be audible.
+
+Corroborating evidence:
+
+- Output routing matrix is fixed, `AudioDevice.F()` inherited by C2313:
+  `L0(0,IN1) L0(1,IN2) L0(2,IN1) L0(3,IN1) L0(4,IN3) L0(5,IN3) L0(6,IN3)`
+  `L0(7,IN1) … L0(16,IN1)` — 17 outputs, 4 inputs, no summing stage.
+- `f18085z0[appId]` (appId → input channel) is declared `new int[20]` in
+  `y0/f.java:280` and **has no initialiser**; it is only ever written for
+  index 1 (`chip/Chip.java:855-864`) and 7 (`g/m.java:36`, `g/l.java:45`).
+  So every appId except radio maps to input `0` = IN1. Radio is the only appId
+  with a dedicated input, which is exactly why radio can never coexist with
+  anything else.
+- `AudioDevice.R()` computes `mixOn` from `f.f18064p` (stream-player-lose) and
+  `r0(mixVol)`; on this unit `mixOn = false` in every observation, including
+  while appId 3 was held and while sound cmd 19 was toggled.
+
+Chips that *can* mix (C32107/C7604/C8288) are routed differently in
+`n0/d4.java:H3()` — several appIds are mapped to distinct channels there. On
+C2313 the same function only sets the pass-through flag
+(`S0()`, `n0/d4.java:1085-1095`), never multi-input routing.
+
+## 6. Practical fix: BT-priority event router
+
+Because only one source can be audible, the useful behaviour is to make BT win
+*when there is actually something to hear*, driven by events rather than by a
+pin (a pin starves radio and steals audio the user is listening to).
+
+`com.syu.ms` pushes state changes to any client that calls
+`IRemoteModule.register(callback, updateCode, 1)` (transact 3) with an
+`IModuleCallback` Binder (desc `com.syu.ipc.IModuleCallback`, transact 1 =
+`H0(updateCode, int[], float[], String[])`). Verified working.
+
+BT module (moduleId 2) update codes, from
+`com.lsec.core.util.data.FinalBt`:
+
+| Code | Constant | Notes |
+|-----:|----------|-------|
+| 9  | `U_PHONE_STATE` | 0 disc, 1 link, 2 conn, 3 dial, **4 ring**, **5 talk** |
+| 12 | `U_TALK_TIME` | ms, >0 = in call |
+| 13 | `U_BTAV_PLAY_STATE` | 1 playing — **sticky, do not trust as "audible now"** |
+| 20/21 | `U_AUTOPICK(+_REMAIN)` | incoming-call activity |
+| 31 | `U_BT_POWER_ON` | BT radio state |
+| 33 | `U_BTRING_PERCENT` | ring volume ramp |
+
+Policy implemented in the test app's `RouterService`:
+
+- ring / in call → `main.cmd0 [2]` (phone always wins)
+- A2DP playing → `main.cmd0 [3]` (BT media wins over radio)
+- idle → `main.cmd0 [0]`, **only if we claimed the source**, so the stock
+  focus logic is never fought
+- on incoming ring, play a local ringtone with
+  `USAGE_NOTIFICATION_RINGTONE` so calls are audible even when the phone's own
+  tone never reaches the HU sink
+
+### Pitfall: registration replays cached values
+
+`register()` immediately replays the master's cached values. `U_BTAV_PLAY_STATE`
+is sticky across sessions and also flips on mere media-session presence, so
+acting on the first burst **steals the source the user is actually listening
+to** (observed: router claimed appId 3 on start and cut off playing audio).
+Seed state from the first burst, act only on subsequent transitions, and never
+claim on startup.
+
+### Command encoding pitfall (cost hours of false results)
+
+`IRemoteModule.cmd` is `cmd(int cmdId, int[] ints, float[] flts, String[] strs)`
+at transact 1. The cmdId is a **separate `writeInt`**; putting the command code
+inside the int array makes the master receive `cmd:0, ints[code, args...]`, and
+sound cmd 0 means *set absolute volume*. Every probe then silently acted as
+"set volume to <code>" and looked like a no-op. Correct sequence:
+
+    d.writeInterfaceToken("com.syu.ipc.IRemoteModule");
+    d.writeInt(cmdId);
+    d.writeIntArray(args);
+    d.writeFloatArray(null);
+    d.writeStringArray(null);
